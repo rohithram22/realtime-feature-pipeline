@@ -1,0 +1,13 @@
+# --- Stage 1 runtime ---
+confluent-kafka>=2.5,<3      # Kafka client built on librdkafka (C), fast, supports idempotence/transactions
+redis>=5.0,<8                # Online feature store client
+fastapi>=0.115,<1            # Feature-serving API
+uvicorn[standard]>=0.30,<1   # ASGI server for FastAPI
+pydantic>=2.7,<3             # Event schema validation
+orjson>=3.10,<4              # Fast JSON encode/decode (serialization is on the hot path)
+numpy>=1.26,<3               # Zipf sampling in the generator + latency percentiles
+
+# --- Dev ---
+pytest>=8,<10
+
+# PyFlink deps go in requirements-flink.txt (Step 9), since they're heavy and only needed later.
