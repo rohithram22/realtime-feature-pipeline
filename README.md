@@ -31,14 +31,17 @@ _Diagram coming in Step 12._
 | `results/` | Benchmark outputs |
 
 ## Quickstart
-_Coming in Step 2._
+```bash
+make up       # start Kafka (KRaft) + Redis, wait for health checks
+make smoke    # verify Kafka + Redis are reachable from Python
+```
 
 ## Latency results
 _Coming in Steps 7 and 11._
 
 ## Roadmap
 - [x] 1. Codespace + repo setup
-- [ ] 2. Kafka + Redis via Docker Compose
+- [x] 2. Kafka + Redis via Docker Compose
 - [ ] 3. Event schema + topic design
 - [ ] 4. Event generator
 - [ ] 5. Stage 1 consumer
@@ -51,4 +54,16 @@ _Coming in Steps 7 and 11._
 - [ ] 12. Final docs
 
 ## Cleanup
-_Coming in Step 2._
+```bash
+make down     # stop containers, keep Kafka data
+make clean    # stop containers and delete Kafka data
+make nuke     # also prune unused images and build cache
+```
+Stop your codespace when you're done: Command Palette → "Codespaces: Stop Current Codespace".
+
+
+## Learning notes
+Foundational notes I wrote while building this project:
+- [Kafka](docs/notes/Kafka-and-Flink-README.md)
+- [Redis](docs/notes/Redis-README.md)
+- [Docker & containers](docs/notes/Docker-README.md)
