@@ -2,6 +2,7 @@
 
 Run from the repo root:
     python -m stage1_consumer.consume                     # resume where the group left off
+    python -m stage1_consumer.consume --sink memory       # keep features in memory only
     python -m stage1_consumer.consume --reset latest      # new group? start at the end
     python -m stage1_consumer.consume --group my-test     # a separate, independent group
 """
@@ -17,7 +18,7 @@ from pydantic import ValidationError
 from common.config import DLQ_TOPIC, EVENTS_TOPIC, KAFKA_BOOTSTRAP
 from common.schema import decode, now_ms
 from stage1_consumer.features import FeatureState
-from stage1_consumer.sinks import FeatureSink, MemorySink
+from stage1_consumer.sinks import FeatureSink, MemorySink, RedisSink
 
 
 def consumer_config(group: str, reset: str) -> dict:
@@ -73,6 +74,7 @@ class Report:
         self.processed = 0
         self.busy_s = 0.0                 # time spent processing (not waiting for data)
         self.freshness_ms: list[int] = []  # now - emit_time, at the moment features updated
+        self.sink_ms: list[float] = []     # how long each batch write to the sink took
 
     def lag(self) -> int:
         """Messages in Kafka that this consumer hasn't processed yet."""
@@ -95,21 +97,24 @@ class Report:
         p50 = fresh[len(fresh) // 2] if fresh else 0
         p99 = fresh[min(len(fresh) - 1, int(len(fresh) * 0.99))] if fresh else 0
         per_event_us = 1e6 * self.busy_s / self.processed if self.processed else 0
+        sink = sorted(self.sink_ms)
+        sink_p99 = sink[min(len(sink) - 1, int(len(sink) * 0.99))] if sink else 0.0
         c = state.counts
         print(
             f"processed/s={self.processed / self.interval_s:7.0f}  lag={self.lag():7d}"
             f"  users={len(state.users):5d}  late={c['late']}  too_late={c['too_late']}"
             f"  dlq={dlq.sent}  cost={per_event_us:5.1f}us/event"
-            f"  freshness_p50={p50}ms p99={p99}ms"
+            f"  sink_p99={sink_p99:.1f}ms  freshness_p50={p50}ms p99={p99}ms"
         )
         self.processed, self.busy_s = 0, 0.0
         self.freshness_ms.clear()
+        self.sink_ms.clear()
         return True
 
-    def print_sample(self, sink: MemorySink, n: int = 3) -> None:
-        """Show the features of the n most active users."""
-        top = sorted(sink.latest.values(), key=lambda f: f["plays_1h"], reverse=True)[:n]
-        for f in top:
+    def print_sample(self, state: FeatureState, n: int = 3) -> None:
+        """Show the current features of the n most active users."""
+        busiest = sorted(state.users, key=lambda u: state.users[u].plays, reverse=True)[:n]
+        for f in (state.features(u, now_ms()) for u in busiest):
             print(f"   user {f['user_id']:>5}: plays_5m={f['plays_5m']:4d} plays_1h={f['plays_1h']:5d}"
                   f" skip_rate_1h={f['skip_rate_1h']} top_genre_1h={f['top_genre_1h']}"
                   f" ({f['top_genre_share_1h']}) avg_rating_1h={f['avg_rating_1h']}")
@@ -173,7 +178,9 @@ def run(args: argparse.Namespace, sink: FeatureSink) -> None:
                 # Coalesce: a user who appears 10 times in this batch is written once,
                 # with features that already include all 10 events.
                 t = now_ms()
+                write_started = time.perf_counter()
                 sink.write({u: state.features(u, t) for u in updated_users})
+                report.sink_ms.append(1000 * (time.perf_counter() - write_started))
                 # Freshness: how long ago each event entered the system, measured at
                 # the moment its effect became visible in the sink.
                 report.freshness_ms.extend(t - e for e in emit_times)
@@ -181,8 +188,8 @@ def run(args: argparse.Namespace, sink: FeatureSink) -> None:
 
             if report.maybe_print(state, dlq):
                 reports += 1
-                if isinstance(sink, MemorySink) and reports % sample_every == 0:
-                    report.print_sample(sink)
+                if reports % sample_every == 0:
+                    report.print_sample(state)
     finally:
         print("stopping: committing offsets and leaving the group...")
         dlq.close()
@@ -198,6 +205,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--group", default="stage1-features", help="consumer group id")
     p.add_argument("--reset", choices=["earliest", "latest"], default="earliest",
                    help="where a group with no saved offsets starts")
+    p.add_argument("--sink", choices=["redis", "memory"], default="redis",
+                   help="where features are written")
     p.add_argument("--batch-size", type=int, default=500, help="max messages taken per batch")
     p.add_argument("--batch-timeout-ms", type=float, default=50,
                    help="max time to wait for a batch to fill")
@@ -208,4 +217,5 @@ def parse_args() -> argparse.Namespace:
 
 
 if __name__ == "__main__":
-    run(parse_args(), MemorySink())
+    args = parse_args()
+    run(args, RedisSink() if args.sink == "redis" else MemorySink())

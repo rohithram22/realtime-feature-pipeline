@@ -9,5 +9,7 @@ numpy>=1.26,<3               # Zipf sampling in the generator + latency percenti
 
 # --- Dev ---
 pytest>=8,<10
+fakeredis>=2.20,<3          # in-memory imitation of Redis for tests
+httpx>=0.27,<1              # required by FastAPI's TestClient
 
 # PyFlink deps go in requirements-flink.txt (Step 9), since they're heavy and only needed later.

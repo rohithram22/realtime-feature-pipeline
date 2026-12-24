@@ -1,4 +1,4 @@
-.PHONY: up down ps logs smoke clean nuke topics demo schema test produce consume
+.PHONY: up down ps logs smoke clean nuke topics demo schema test produce consume api
 
 up:            ## start Kafka + Redis and wait until healthy
 	docker compose up -d --wait
@@ -43,3 +43,6 @@ produce:       ## stream events into Kafka, e.g. make produce RATE=1000 DURATION
 
 consume:       ## run the Stage 1 feature consumer (Ctrl-C to stop)
 	python -m stage1_consumer.consume
+
+api:           ## serve features at http://localhost:8000 (docs at /docs)
+	uvicorn api.main:app --port 8000
