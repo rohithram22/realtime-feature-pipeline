@@ -1,4 +1,4 @@
-.PHONY: up down ps logs smoke clean nuke
+.PHONY: up down ps logs smoke clean nuke topics demo schema test produce
 
 up:            ## start Kafka + Redis and wait until healthy
 	docker compose up -d --wait
@@ -23,8 +23,6 @@ nuke:          ## also remove unused images and build cache to free disk
 	docker image prune -f
 	docker builder prune -f
 
-.PHONY: up down ps logs smoke clean nuke topics demo schema test
-
 topics:        ## create user-events + DLQ topics (safe to re-run)
 	python -m scripts.create_topics
 
@@ -36,3 +34,9 @@ schema:        ## export the event contract as JSON Schema
 
 test:          ## run unit tests
 	python -m pytest -q	
+
+RATE ?= 200
+DURATION ?= 30
+
+produce:       ## stream events into Kafka, e.g. make produce RATE=1000 DURATION=60
+	python -m generator.produce --rate $(RATE) --duration $(DURATION)
