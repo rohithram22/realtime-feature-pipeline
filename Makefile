@@ -1,4 +1,4 @@
-.PHONY: up down ps logs smoke clean nuke topics demo schema test produce
+.PHONY: up down ps logs smoke clean nuke topics demo schema test produce consume
 
 up:            ## start Kafka + Redis and wait until healthy
 	docker compose up -d --wait
@@ -40,3 +40,6 @@ DURATION ?= 30
 
 produce:       ## stream events into Kafka, e.g. make produce RATE=1000 DURATION=60
 	python -m generator.produce --rate $(RATE) --duration $(DURATION)
+
+consume:       ## run the Stage 1 feature consumer (Ctrl-C to stop)
+	python -m stage1_consumer.consume
