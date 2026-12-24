@@ -22,3 +22,17 @@ nuke:          ## also remove unused images and build cache to free disk
 	docker compose down -v
 	docker image prune -f
 	docker builder prune -f
+
+.PHONY: up down ps logs smoke clean nuke topics demo schema test
+
+topics:        ## create user-events + DLQ topics (safe to re-run)
+	python -m scripts.create_topics
+
+demo:          ## see keys, partitions and ordering in action
+	python -m scripts.partition_demo
+
+schema:        ## export the event contract as JSON Schema
+	python -m scripts.export_schema
+
+test:          ## run unit tests
+	python -m pytest -q	

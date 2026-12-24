@@ -1,0 +1,98 @@
+{
+  "$defs": {
+    "Action": {
+      "enum": [
+        "play",
+        "pause",
+        "skip",
+        "finish",
+        "rate"
+      ],
+      "title": "Action",
+      "type": "string"
+    },
+    "Genre": {
+      "enum": [
+        "pop",
+        "rock",
+        "hiphop",
+        "electronic",
+        "jazz",
+        "classical",
+        "country",
+        "rnb",
+        "indie",
+        "latin"
+      ],
+      "title": "Genre",
+      "type": "string"
+    }
+  },
+  "properties": {
+    "schema_version": {
+      "default": 1,
+      "minimum": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "event_id": {
+      "title": "Event Id",
+      "type": "string"
+    },
+    "user_id": {
+      "minimum": 0,
+      "title": "User Id",
+      "type": "integer"
+    },
+    "item_id": {
+      "minimum": 0,
+      "title": "Item Id",
+      "type": "integer"
+    },
+    "genre": {
+      "$ref": "#/$defs/Genre"
+    },
+    "action": {
+      "$ref": "#/$defs/Action"
+    },
+    "rating": {
+      "anyOf": [
+        {
+          "maximum": 5,
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Rating"
+    },
+    "session_id": {
+      "title": "Session Id",
+      "type": "string"
+    },
+    "event_time_ms": {
+      "exclusiveMinimum": 0,
+      "title": "Event Time Ms",
+      "type": "integer"
+    },
+    "emit_time_ms": {
+      "exclusiveMinimum": 0,
+      "title": "Emit Time Ms",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "user_id",
+    "item_id",
+    "genre",
+    "action",
+    "session_id",
+    "event_time_ms",
+    "emit_time_ms"
+  ],
+  "title": "UserEvent",
+  "type": "object"
+}
