@@ -130,6 +130,7 @@ def main() -> None:
 
     interval = 1.0 / args.rate
     start = time.perf_counter()
+    start_wall_ms = now_ms()       # the same moment, on the wall clock
     next_send = start              # when the next event is SCHEDULED to go out
     next_report = start + args.stats_interval
     deadline = start + args.duration if args.duration > 0 else float("inf")
@@ -150,7 +151,11 @@ def main() -> None:
             # burst instead of silently lowering the rate (see "behind" in the stats).
             due = min(int((now - next_send) / interval) + 1, 1_000)
             for _ in range(due):
-                event = sim.next_event(now_ms())
+                # Stamp the time this event was SCHEDULED to go out, not the time we
+                # got round to it. If we fall behind, that delay then counts as
+                # latency instead of silently vanishing (see "coordinated omission").
+                scheduled_ms = start_wall_ms + int((next_send - start) * 1000)
+                event = sim.next_event(scheduled_ms)
                 payload = encode(event)
                 if args.bad_fraction and bad_rng.random() < args.bad_fraction:
                     payload = make_bad_payload(payload, bad_rng)

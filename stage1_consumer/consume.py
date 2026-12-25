@@ -5,6 +5,7 @@ Run from the repo root:
     python -m stage1_consumer.consume --sink memory       # keep features in memory only
     python -m stage1_consumer.consume --reset latest      # new group? start at the end
     python -m stage1_consumer.consume --group my-test     # a separate, independent group
+    python -m stage1_consumer.consume --latency-log results/raw/run.csv   # for Step 7
 """
 from __future__ import annotations
 
@@ -145,6 +146,8 @@ def run(args: argparse.Namespace, sink: FeatureSink) -> None:
 
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
+    # Optional per-event timing log for latency benchmarks: emit, received, visible (ms).
+    latency_log = open(args.latency_log, "w", buffering=1 << 20) if args.latency_log else None
     print(f"consuming '{EVENTS_TOPIC}' as group '{args.group}' (reset={args.reset}). Ctrl-C to stop.")
 
     try:
@@ -152,6 +155,7 @@ def run(args: argparse.Namespace, sink: FeatureSink) -> None:
             # Take up to --batch-size messages at once, but never wait longer than the
             # batch timeout for it to fill: bigger batches = cheaper, smaller = fresher.
             msgs = consumer.consume(num_messages=args.batch_size, timeout=args.batch_timeout_ms / 1000)
+            received_ms = now_ms()
             started = time.perf_counter()
             updated_users: set[int] = set()
             emit_times: list[int] = []
@@ -181,9 +185,12 @@ def run(args: argparse.Namespace, sink: FeatureSink) -> None:
                 write_started = time.perf_counter()
                 sink.write({u: state.features(u, t) for u in updated_users})
                 report.sink_ms.append(1000 * (time.perf_counter() - write_started))
-                # Freshness: how long ago each event entered the system, measured at
-                # the moment its effect became visible in the sink.
-                report.freshness_ms.extend(t - e for e in emit_times)
+                # Freshness: how long ago each event entered the system, measured once
+                # the write has finished, i.e. when its effect is visible to readers.
+                visible_ms = now_ms()
+                report.freshness_ms.extend(visible_ms - e for e in emit_times)
+                if latency_log:
+                    latency_log.write("".join(f"{e},{received_ms},{visible_ms}\n" for e in emit_times))
             report.busy_s += time.perf_counter() - started
 
             if report.maybe_print(state, dlq):
@@ -192,6 +199,8 @@ def run(args: argparse.Namespace, sink: FeatureSink) -> None:
                     report.print_sample(state)
     finally:
         print("stopping: committing offsets and leaving the group...")
+        if latency_log:
+            latency_log.close()
         dlq.close()
         sink.close()
         consumer.close()  # commits stored offsets, triggers a clean rebalance
@@ -208,8 +217,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--sink", choices=["redis", "memory"], default="redis",
                    help="where features are written")
     p.add_argument("--batch-size", type=int, default=500, help="max messages taken per batch")
-    p.add_argument("--batch-timeout-ms", type=float, default=50,
+    p.add_argument("--batch-timeout-ms", type=float, default=5,
                    help="max time to wait for a batch to fill")
+    p.add_argument("--latency-log", default=None,
+                   help="write emit,received,visible timestamps per event to this CSV")
     p.add_argument("--stats-interval", type=float, default=1.0)
     p.add_argument("--sample-interval", type=float, default=5.0,
                    help="seconds between printing a sample of features")

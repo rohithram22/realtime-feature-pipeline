@@ -1,4 +1,4 @@
-.PHONY: up down ps logs smoke clean nuke topics demo schema test produce consume api
+.PHONY: up down ps logs smoke clean nuke topics demo schema test produce consume api bench bench-batch bench-api
 
 up:            ## start Kafka + Redis and wait until healthy
 	docker compose up -d --wait
@@ -46,3 +46,12 @@ consume:       ## run the Stage 1 feature consumer (Ctrl-C to stop)
 
 api:           ## serve features at http://localhost:8000 (docs at /docs)
 	uvicorn api.main:app --port 8000
+
+bench:         ## Stage 1 end-to-end latency across event rates (~5 min)
+	python -m bench.run_latency
+
+bench-batch:   ## how the consumer's batch wait changes latency at 1,000 ev/s (~3 min)
+	python -m bench.run_latency --rates 1000 --batch-timeouts 5 20 50 100 --name batch_wait
+
+bench-api:     ## serving latency of the feature API (run `make api` in another terminal first)
+	python -m bench.api_latency --concurrency 1 10 50
