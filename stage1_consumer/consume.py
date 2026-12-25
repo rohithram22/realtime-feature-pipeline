@@ -2,6 +2,7 @@
 
 Run from the repo root:
     python -m stage1_consumer.consume                     # resume where the group left off
+    python -m stage1_consumer.consume --rebuild-minutes 60   # rebuild state from the last hour first
     python -m stage1_consumer.consume --sink memory       # keep features in memory only
     python -m stage1_consumer.consume --reset latest      # new group? start at the end
     python -m stage1_consumer.consume --group my-test     # a separate, independent group
@@ -13,7 +14,7 @@ import argparse
 import signal
 import time
 
-from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
+from confluent_kafka import Consumer, KafkaError, KafkaException, Producer, TopicPartition
 from pydantic import ValidationError
 
 from common.config import DLQ_TOPIC, EVENTS_TOPIC, KAFKA_BOOTSTRAP
@@ -29,7 +30,7 @@ def consumer_config(group: str, reset: str) -> dict:
         # Only used when this group has NO saved position for a partition.
         "auto.offset.reset": reset,
         # At-least-once: we tell the client which offsets are safe to commit
-        # (store_offsets, after processing), and it commits those every second.
+        # (store_offsets, after the batch is written), and it commits them every second.
         "enable.auto.commit": True,
         "auto.commit.interval.ms": 1000,
         "enable.auto.offset.store": False,
@@ -37,6 +38,62 @@ def consumer_config(group: str, reset: str) -> dict:
         "partition.assignment.strategy": "cooperative-sticky",
         "client.id": "stage1-consumer",
     }
+
+
+def plan_replay(resume_at: int, offset_at_start_time: int) -> tuple[int, int]:
+    """Decide where to start reading one partition when rebuilding state.
+
+    resume_at:            where normal processing should continue (the committed
+                          offset, or the end of the partition for a new group)
+    offset_at_start_time: Kafka's answer to "first offset at or after N minutes ago"
+                          (-1 if every message is older than that)
+    Returns (start, until): read from `start`; offsets below `until` are replay.
+    """
+    if 0 <= offset_at_start_time < resume_at:
+        return offset_at_start_time, resume_at
+    return resume_at, resume_at  # nothing to replay
+
+
+class Replay:
+    """Tracks partitions that are being re-read to rebuild state after a restart.
+
+    While a partition replays, its events update state but are NOT written to the
+    sink (the features would be incomplete) and their offsets are NOT stored (they
+    were committed long ago). When a partition's replay ends, every user it touched
+    is written once, with complete features.
+    """
+
+    def __init__(self) -> None:
+        self.until: dict[int, int] = {}          # partition -> first offset of live data
+        self.touched: dict[int, set[int]] = {}   # partition -> users updated during replay
+        self.events = 0
+        self.started_at = time.monotonic()
+
+    @property
+    def active(self) -> bool:
+        return bool(self.until)
+
+    def start(self, partition: int, until: int) -> None:
+        self.until[partition] = until
+        self.touched[partition] = set()
+        self.started_at = time.monotonic()
+
+    def is_replay(self, partition: int, offset: int) -> bool:
+        until = self.until.get(partition)
+        return until is not None and offset < until
+
+    def finish_if_done(self, partition: int, offset: int) -> set[int] | None:
+        """After processing `offset`: if that was the last replayed message,
+        end replay for the partition and return the users to write."""
+        until = self.until.get(partition)
+        if until is not None and offset >= until - 1:
+            del self.until[partition]
+            return self.touched.pop(partition)
+        return None
+
+    def drop(self, partition: int) -> None:
+        self.until.pop(partition, None)
+        self.touched.pop(partition, None)
 
 
 class DeadLetters:
@@ -61,7 +118,7 @@ class DeadLetters:
         self.producer.poll(0)
         self.sent += 1
 
-    def close(self) -> None:
+    def flush(self) -> None:
         self.producer.flush(10)
 
 
@@ -77,19 +134,22 @@ class Report:
         self.freshness_ms: list[int] = []  # now - emit_time, at the moment features updated
         self.sink_ms: list[float] = []     # how long each batch write to the sink took
 
-    def lag(self) -> int:
-        """Messages in Kafka that this consumer hasn't processed yet."""
-        total = 0
+    def lag(self) -> int | None:
+        """Messages in Kafka not yet processed, or None if Kafka can't be asked right now."""
         assignment = self.consumer.assignment()
         if not assignment:
             return 0
-        for tp in self.consumer.position(assignment):
-            _low, high = self.consumer.get_watermark_offsets(tp, timeout=1, cached=False)
-            if tp.offset >= 0:
-                total += max(0, high - tp.offset)
+        total = 0
+        try:
+            for tp in self.consumer.position(assignment):
+                _low, high = self.consumer.get_watermark_offsets(tp, timeout=1, cached=False)
+                if tp.offset >= 0:
+                    total += max(0, high - tp.offset)
+        except KafkaException:
+            return None  # e.g. the broker is restarting: reporting must never stop the real work
         return total
 
-    def maybe_print(self, state: FeatureState, dlq: DeadLetters) -> bool:
+    def maybe_print(self, state: FeatureState, dlq: DeadLetters, replay: Replay) -> bool:
         """Print a stats line if the interval has passed. Returns True if it printed."""
         if time.monotonic() < self.next_at:
             return False
@@ -101,11 +161,13 @@ class Report:
         sink = sorted(self.sink_ms)
         sink_p99 = sink[min(len(sink) - 1, int(len(sink) * 0.99))] if sink else 0.0
         c = state.counts
+        replaying = f"  REPLAYING {sorted(replay.until)}" if replay.active else ""
+        lag = self.lag()
         print(
-            f"processed/s={self.processed / self.interval_s:7.0f}  lag={self.lag():7d}"
+            f"processed/s={self.processed / self.interval_s:7.0f}  lag={'?' if lag is None else lag:>7}"
             f"  users={len(state.users):5d}  late={c['late']}  too_late={c['too_late']}"
             f"  dlq={dlq.sent}  cost={per_event_us:5.1f}us/event"
-            f"  sink_p99={sink_p99:.1f}ms  freshness_p50={p50}ms p99={p99}ms"
+            f"  sink_p99={sink_p99:.1f}ms  freshness_p50={p50}ms p99={p99}ms{replaying}"
         )
         self.processed, self.busy_s = 0, 0.0
         self.freshness_ms.clear()
@@ -121,22 +183,43 @@ class Report:
                   f" ({f['top_genre_share_1h']}) avg_rating_1h={f['avg_rating_1h']}")
 
 
-def on_assign(consumer, partitions):
-    print(f"assigned:  {sorted(p.partition for p in partitions)}")
-
-
-def on_revoke(consumer, partitions):
-    print(f"revoked:   {sorted(p.partition for p in partitions)}")
-
-
 def run(args: argparse.Namespace, sink: FeatureSink) -> None:
     consumer = Consumer(consumer_config(args.group, args.reset))
-    consumer.subscribe([EVENTS_TOPIC], on_assign=on_assign, on_revoke=on_revoke)
     state = FeatureState()
     dlq = DeadLetters()
     report = Report(consumer, args.stats_interval)
+    replay = Replay()
     sample_every = max(1, round(args.sample_interval / args.stats_interval))
     reports = 0
+
+    def on_assign(c: Consumer, partitions: list[TopicPartition]) -> None:
+        print(f"assigned:  {sorted(p.partition for p in partitions)}")
+        if not args.rebuild_minutes or not partitions:
+            return  # let the client start each partition at its committed offset
+        # Rebuild: start each partition N minutes back, so state covers the window.
+        since_ms = now_ms() - int(args.rebuild_minutes * 60_000)
+        committed = {tp.partition: tp.offset for tp in c.committed(partitions, timeout=10)}
+        lookups = [TopicPartition(p.topic, p.partition, since_ms) for p in partitions]
+        by_time = {tp.partition: tp.offset for tp in c.offsets_for_times(lookups, timeout=10)}
+        plan = []
+        for p in partitions:
+            resume_at = committed[p.partition]
+            if resume_at < 0:  # new group: "now" is the end of the partition
+                resume_at = c.get_watermark_offsets(p, timeout=10)[1]
+            start, until = plan_replay(resume_at, by_time[p.partition])
+            plan.append(TopicPartition(p.topic, p.partition, start))
+            if start < until:
+                replay.start(p.partition, until)
+                print(f"   partition {p.partition}: replaying offsets {start}..{until - 1} "
+                      f"({until - start} events) before resuming")
+        c.incremental_assign(plan)  # we chose the start offsets, so we assign them ourselves
+
+    def on_revoke(c: Consumer, partitions: list[TopicPartition]) -> None:
+        print(f"revoked:   {sorted(p.partition for p in partitions)}")
+        for p in partitions:
+            replay.drop(p.partition)
+
+    consumer.subscribe([EVENTS_TOPIC], on_assign=on_assign, on_revoke=on_revoke)
 
     running = True
 
@@ -159,6 +242,8 @@ def run(args: argparse.Namespace, sink: FeatureSink) -> None:
             started = time.perf_counter()
             updated_users: set[int] = set()
             emit_times: list[int] = []
+            done_offsets: dict[tuple[str, int], int] = {}  # newest live offset per partition
+            dead_lettered = False
 
             for msg in msgs:
                 err = msg.error()
@@ -166,16 +251,32 @@ def run(args: argparse.Namespace, sink: FeatureSink) -> None:
                     if err.code() == KafkaError._PARTITION_EOF:
                         continue
                     raise KafkaException(err)
+                partition, offset = msg.partition(), msg.offset()
+                replaying = replay.is_replay(partition, offset)
                 try:
                     event = decode(msg.value()).model_dump()
                 except (ValidationError, ValueError) as exc:
-                    dlq.send(msg, f"{type(exc).__name__}: {exc}")
+                    if not replaying:  # a replayed bad event was dead-lettered the first time
+                        dlq.send(msg, f"{type(exc).__name__}: {exc}")
+                        dead_lettered = True
                 else:
                     state.apply(event)
-                    updated_users.add(event["user_id"])
-                    emit_times.append(event["emit_time_ms"])
-                # Processed (or dead-lettered): now it's safe to commit past it.
-                consumer.store_offsets(message=msg)
+                    if replaying:
+                        replay.touched[partition].add(event["user_id"])
+                        replay.events += 1
+                    else:
+                        updated_users.add(event["user_id"])
+                        emit_times.append(event["emit_time_ms"])
+                if not replaying:
+                    done_offsets[(msg.topic(), partition)] = offset
+                finished_users = replay.finish_if_done(partition, offset)
+                if finished_users is not None:
+                    updated_users |= finished_users
+                    print(f"   partition {partition}: replay finished, writing "
+                          f"{len(finished_users)} rebuilt users")
+                    if not replay.active:
+                        print(f"replay complete: {replay.events} events re-read in "
+                              f"{time.monotonic() - replay.started_at:.1f}s")
                 report.processed += 1
 
             if updated_users:
@@ -191,9 +292,19 @@ def run(args: argparse.Namespace, sink: FeatureSink) -> None:
                 report.freshness_ms.extend(visible_ms - e for e in emit_times)
                 if latency_log:
                     latency_log.write("".join(f"{e},{received_ms},{visible_ms}\n" for e in emit_times))
+
+            if done_offsets:
+                if dead_lettered:
+                    dlq.flush()  # make sure dead letters are safely in Kafka first
+                # Only now, after the batch's results are written, is it safe to mark
+                # these events as done. (+1: a committed offset means "next to read".)
+                consumer.store_offsets(offsets=[
+                    TopicPartition(topic, partition, offset + 1)
+                    for (topic, partition), offset in done_offsets.items()
+                ])
             report.busy_s += time.perf_counter() - started
 
-            if report.maybe_print(state, dlq):
+            if report.maybe_print(state, dlq, replay):
                 reports += 1
                 if reports % sample_every == 0:
                     report.print_sample(state)
@@ -201,7 +312,7 @@ def run(args: argparse.Namespace, sink: FeatureSink) -> None:
         print("stopping: committing offsets and leaving the group...")
         if latency_log:
             latency_log.close()
-        dlq.close()
+        dlq.flush()
         sink.close()
         consumer.close()  # commits stored offsets, triggers a clean rebalance
         c = state.counts
@@ -214,6 +325,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--group", default="stage1-features", help="consumer group id")
     p.add_argument("--reset", choices=["earliest", "latest"], default="earliest",
                    help="where a group with no saved offsets starts")
+    p.add_argument("--rebuild-minutes", type=float, default=0,
+                   help="on startup, re-read this many minutes of events to rebuild state")
     p.add_argument("--sink", choices=["redis", "memory"], default="redis",
                    help="where features are written")
     p.add_argument("--batch-size", type=int, default=500, help="max messages taken per batch")

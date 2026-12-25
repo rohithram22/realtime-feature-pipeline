@@ -1,4 +1,4 @@
-.PHONY: up down ps logs smoke clean nuke topics demo schema test produce consume api bench bench-batch bench-api
+.PHONY: up down ps logs smoke clean nuke topics demo schema test produce consume api bench bench-batch bench-api lab-setup lab
 
 up:            ## start Kafka + Redis and wait until healthy
 	docker compose up -d --wait
@@ -55,3 +55,11 @@ bench-batch:   ## how the consumer's batch wait changes latency at 1,000 ev/s (~
 
 bench-api:     ## serving latency of the feature API (run `make api` in another terminal first)
 	python -m bench.api_latency --concurrency 1 10 50
+
+lab-setup:     ## failure lab: create lab-events with 100,000 known events
+	python -m failure_lab.delivery_demo setup
+
+lab:           ## failure lab: count them three ways while crashing on purpose
+	python -m failure_lab.delivery_demo run at-most-once
+	python -m failure_lab.delivery_demo run at-least-once
+	python -m failure_lab.delivery_demo run exactly-once

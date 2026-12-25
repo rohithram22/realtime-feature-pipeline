@@ -46,10 +46,9 @@ class RedisSink:
         self.client = client or redis.Redis(
             host=REDIS_HOST,
             port=REDIS_PORT,
-            # A brief network blip shouldn't crash the consumer: retry a few times,
-            # waiting a little longer each time (50 ms, 100 ms, ... up to 1 s).
-            retry=Retry(ExponentialBackoff(cap=1.0, base=0.05), retries=5),
-            retry_on_error=[redis.ConnectionError, redis.TimeoutError],
+            # A blip or a quick Redis restart shouldn't crash the consumer: retry,
+            # waiting longer each time (50 ms, 100 ms, ... capped at 2 s), roughly 15-20 s in total.
+            retry=Retry(ExponentialBackoff(cap=2.0, base=0.05), retries=12),
         )
         self.client.ping()  # fail fast at startup if Redis isn't reachable
         self.writes = 0
