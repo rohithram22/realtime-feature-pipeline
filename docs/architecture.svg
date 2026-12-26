@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 560" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#4A5568"/>
+    </marker>
+    <marker id="r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#B03A2E"/>
+    </marker>
+  </defs>
+  <rect width="980" height="560" fill="#FFFFFF"/>
+  <text x="490" y="34" text-anchor="middle" font-size="20" font-weight="600" fill="#1A202C">Real-time feature pipeline</text>
+  <text x="490" y="56" text-anchor="middle" font-size="13" fill="#4A5568">user events → rolling per-user features → online store → serving API, measured end to end</text>
+
+  <!-- generator -->
+  <rect x="18" y="200" width="180" height="110" rx="10" fill="#EBF4FF" stroke="#2E6DB4" stroke-width="1.5"/>
+  <text x="105" y="230" text-anchor="middle" font-size="15" font-weight="600" fill="#1A202C">Event generator</text>
+  <text x="105" y="252" text-anchor="middle" font-size="12" fill="#4A5568">Zipf users &amp; items</text>
+  <text x="105" y="270" text-anchor="middle" font-size="12" fill="#4A5568">sessions, late &amp; bad events</text>
+  <text x="105" y="288" text-anchor="middle" font-size="12" fill="#4A5568">idempotent producer</text>
+
+  <!-- kafka -->
+  <rect x="230" y="160" width="190" height="190" rx="10" fill="#FFF8E6" stroke="#D9822B" stroke-width="1.5"/>
+  <text x="325" y="188" text-anchor="middle" font-size="15" font-weight="600" fill="#1A202C">Apache Kafka (KRaft)</text>
+  <text x="325" y="208" text-anchor="middle" font-size="12" fill="#4A5568">topic user-events</text>
+  <rect x="250" y="220" width="150" height="24" rx="4" fill="#FFFFFF" stroke="#D9822B"/>
+  <text x="325" y="237" text-anchor="middle" font-size="12" fill="#1A202C">partition 0</text>
+  <rect x="250" y="250" width="150" height="24" rx="4" fill="#FFFFFF" stroke="#D9822B"/>
+  <text x="325" y="267" text-anchor="middle" font-size="12" fill="#1A202C">partition 1</text>
+  <rect x="250" y="280" width="150" height="24" rx="4" fill="#FFFFFF" stroke="#D9822B"/>
+  <text x="325" y="297" text-anchor="middle" font-size="12" fill="#1A202C">partition 2</text>
+  <text x="325" y="332" text-anchor="middle" font-size="11" fill="#4A5568">key = user_id (murmur2) · 24 h retention</text>
+
+  <!-- dlq -->
+  <rect x="245" y="420" width="160" height="56" rx="10" fill="#FDECEA" stroke="#B03A2E" stroke-width="1.5"/>
+  <text x="325" y="444" text-anchor="middle" font-size="14" font-weight="600" fill="#1A202C">user-events-dlq</text>
+  <text x="325" y="463" text-anchor="middle" font-size="11" fill="#4A5568">invalid &amp; too-late events</text>
+
+  <!-- stage1 -->
+  <rect x="480" y="110" width="220" height="120" rx="10" fill="#EAF7EE" stroke="#3A9D5D" stroke-width="1.5"/>
+  <text x="590" y="138" text-anchor="middle" font-size="15" font-weight="600" fill="#1A202C">Stage 1: Python consumer</text>
+  <text x="590" y="160" text-anchor="middle" font-size="12" fill="#4A5568">10 s buckets, 5 min / 1 h windows</text>
+  <text x="590" y="178" text-anchor="middle" font-size="12" fill="#4A5568">offsets stored after Redis write</text>
+  <text x="590" y="196" text-anchor="middle" font-size="12" fill="#4A5568">state rebuilt by replay on restart</text>
+  <text x="590" y="216" text-anchor="middle" font-size="11" font-style="italic" fill="#3A9D5D">p99 43 ms at 5,000 ev/s</text>
+
+  <!-- stage2 -->
+  <rect x="480" y="280" width="220" height="140" rx="10" fill="#F3EBFA" stroke="#8E44AD" stroke-width="1.5"/>
+  <text x="590" y="308" text-anchor="middle" font-size="15" font-weight="600" fill="#1A202C">Stage 2: PyFlink job</text>
+  <text x="590" y="330" text-anchor="middle" font-size="12" fill="#4A5568">source → parse → key_by(user)</text>
+  <text x="590" y="348" text-anchor="middle" font-size="12" fill="#4A5568">keyed state, checkpoints / 10 s</text>
+  <text x="590" y="366" text-anchor="middle" font-size="12" fill="#4A5568">watermarks, event-time timers</text>
+  <text x="590" y="384" text-anchor="middle" font-size="12" fill="#4A5568">same feature logic as Stage 1</text>
+  <text x="590" y="406" text-anchor="middle" font-size="11" font-style="italic" fill="#8E44AD">p99 690 ms at 500 ev/s (tuned)</text>
+
+  <!-- redis -->
+  <rect x="760" y="200" width="180" height="110" rx="10" fill="#FDECEA" stroke="#B03A2E" stroke-width="1.5"/>
+  <text x="850" y="228" text-anchor="middle" font-size="15" font-weight="600" fill="#1A202C">Redis (online store)</text>
+  <text x="850" y="250" text-anchor="middle" font-size="12" fill="#4A5568">hash per user</text>
+  <text x="850" y="268" text-anchor="middle" font-size="11" fill="#4A5568">features:v1:user:&lt;id&gt;</text>
+  <text x="850" y="288" text-anchor="middle" font-size="12" fill="#4A5568">2 h TTL, no persistence</text>
+
+  <!-- api -->
+  <rect x="760" y="390" width="180" height="90" rx="10" fill="#EBF4FF" stroke="#2E6DB4" stroke-width="1.5"/>
+  <text x="850" y="418" text-anchor="middle" font-size="15" font-weight="600" fill="#1A202C">FastAPI</text>
+  <text x="850" y="440" text-anchor="middle" font-size="12" fill="#4A5568">GET /features/{user_id}</text>
+  <text x="850" y="458" text-anchor="middle" font-size="12" fill="#4A5568">batch, defaults, age_ms</text>
+
+  <!-- arrows -->
+  <line x1="198" y1="255" x2="228" y2="255" stroke="#4A5568" stroke-width="1.8" marker-end="url(#a)"/>
+  <path d="M420,220 C450,220 450,170 478,170" fill="none" stroke="#4A5568" stroke-width="1.8" marker-end="url(#a)"/>
+  <path d="M420,290 C450,290 450,350 478,350" fill="none" stroke="#4A5568" stroke-width="1.8" marker-end="url(#a)"/>
+  <text x="590" y="258" text-anchor="middle" font-size="11" fill="#4A5568">(one stage runs at a time)</text>
+  <path d="M700,170 C730,170 730,240 758,240" fill="none" stroke="#4A5568" stroke-width="1.8" marker-end="url(#a)"/>
+  <path d="M700,350 C730,350 730,275 758,275" fill="none" stroke="#4A5568" stroke-width="1.8" marker-end="url(#a)"/>
+  <line x1="850" y1="310" x2="850" y2="388" stroke="#4A5568" stroke-width="1.8" marker-start="url(#a)"/>
+  <path d="M480,405 C450,440 430,450 407,452" fill="none" stroke="#B03A2E" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#r)"/>
+  <path d="M480,215 C445,240 445,400 380,418" fill="none" stroke="#B03A2E" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#r)"/>
+
+  <!-- latency bar -->
+  <line x1="105" y1="520" x2="850" y2="520" stroke="#2E6DB4" stroke-width="1.2" marker-start="url(#a)" marker-end="url(#a)"/>
+  <text x="478" y="512" text-anchor="middle" font-size="12" fill="#2E6DB4">end-to-end latency: scheduled send time → features readable in Redis (target p99 &lt; 500 ms)</text>
+</svg>
