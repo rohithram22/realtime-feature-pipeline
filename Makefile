@@ -1,4 +1,4 @@
-.PHONY: up down ps logs smoke clean nuke topics demo schema test produce consume api bench bench-batch bench-api lab-setup lab
+.PHONY: up down ps logs smoke clean nuke topics demo schema test produce consume api bench bench-batch bench-api lab-setup lab flink-setup flink-selftest flink flink-restore
 
 up:            ## start Kafka + Redis and wait until healthy
 	docker compose up -d --wait
@@ -63,3 +63,19 @@ lab:           ## failure lab: count them three ways while crashing on purpose
 	python -m failure_lab.delivery_demo run at-most-once
 	python -m failure_lab.delivery_demo run at-least-once
 	python -m failure_lab.delivery_demo run exactly-once
+
+KAFKA_CONNECTOR = flink-sql-connector-kafka-5.1.0-2.3.jar
+
+flink-setup:   ## install PyFlink (~750 MB) and download Flink's Kafka connector
+	pip install -r requirements-flink.txt
+	mkdir -p jars
+	curl -fL -o jars/$(KAFKA_CONNECTOR) https://repo1.maven.org/maven2/org/apache/flink/flink-sql-connector-kafka/5.1.0-2.3/$(KAFKA_CONNECTOR)
+
+flink-selftest: ## prove Flink computes exactly the same features as Stage 1 (no Kafka needed)
+	python -m stage2_flink.selftest
+
+flink:         ## run the Stage 2 Flink job (stop `make consume` first)
+	python -m stage2_flink.job
+
+flink-restore: ## restart the Flink job from its newest checkpoint
+	python -m stage2_flink.job --restore latest

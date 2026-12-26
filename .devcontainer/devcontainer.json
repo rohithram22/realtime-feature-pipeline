@@ -4,15 +4,21 @@
     "dockerfile": "Dockerfile"
   },
   "features": {
-    "ghcr.io/devcontainers/features/docker-in-docker:2": {}
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {},
+    "ghcr.io/devcontainers/features/java:1": {
+      "version": "17",
+      "installMaven": "false",
+      "installGradle": "false"
+    }
   },
   "hostRequirements": {
     "cpus": 2,
     "memory": "8gb"
   },
-  "forwardPorts": [8000],
+  "forwardPorts": [8000, 8081],
   "portsAttributes": {
-    "8000": { "label": "Feature API", "onAutoForward": "notify" }
+    "8000": { "label": "Feature API", "onAutoForward": "notify" },
+    "8081": { "label": "Flink Web UI", "onAutoForward": "notify" }
   },
   "postCreateCommand": "bash .devcontainer/post-create.sh",
   "customizations": {

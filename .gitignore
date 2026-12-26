@@ -20,3 +20,5 @@ results/raw/
 !.vscode/settings.json
 .idea/
 .DS_Store
+
+jars/

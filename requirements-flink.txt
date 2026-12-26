@@ -1,0 +1,3 @@
+# Stage 2 only. PyFlink is large (~750 MB: it brings Apache Beam, pandas and pyarrow).
+-r requirements.txt
+apache-flink==2.3.1
