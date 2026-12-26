@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from bench.latency import analyze, chart, markdown_table
+from bench.latency import analyze, chart, load_logs, markdown_table
 
 
 def fake_log(n: int = 10_000, rate: float = 1000, latency_ms: float = 40, seed: int = 0) -> np.ndarray:
@@ -52,4 +52,24 @@ def test_table_and_chart(tmp_path):
     assert table.count("\n") == len(results) + 1
     out = tmp_path / "chart.png"
     chart(results, out, "test")
+    assert out.stat().st_size > 10_000
+
+
+def test_per_subtask_logs_are_combined(tmp_path):
+    prefix = tmp_path / "run.csv"
+    rows = fake_log(n=3_000)
+    for i, part in enumerate(np.array_split(rows, 3)):  # what Flink writes: run.csv.0, .1, .2
+        np.savetxt(f"{prefix}.{i}", part, fmt="%d", delimiter=",")
+    combined = load_logs(prefix)
+    assert len(combined) == 3_000
+    assert sorted(combined[:, 0]) == sorted(rows[:, 0])
+
+
+def test_two_engines_in_one_table_and_chart(tmp_path):
+    results = [analyze(fake_log(rate=r, n=int(r * 10), latency_ms=ms), r, 5, 1, 8, engine=e)
+               for e, ms in (("stage1", 20), ("flink", 60)) for r in (100, 1000)]
+    table = markdown_table(results)
+    assert "| stage1 |" in table and "| flink |" in table
+    out = tmp_path / "engines.png"
+    chart(results, out, "engines")
     assert out.stat().st_size > 10_000

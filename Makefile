@@ -1,4 +1,4 @@
-.PHONY: up down ps logs smoke clean nuke topics demo schema test produce consume api bench bench-batch bench-api lab-setup lab flink-setup flink-selftest flink flink-restore flink-clean
+.PHONY: up down ps logs smoke clean nuke topics demo schema test produce consume api bench bench-batch bench-api lab-setup lab flink-setup flink-selftest flink flink-restore flink-clean bench-engines bench-ckpt
 
 up:            ## start Kafka + Redis and wait until healthy
 	docker compose up -d --wait
@@ -82,3 +82,9 @@ flink-restore: ## restart the Flink job from its newest checkpoint
 
 flink-clean:   ## delete saved Flink checkpoints (needed once after Step 10's graph change)
 	rm -rf flink-checkpoints	
+
+bench-engines:  ## Stage 1 vs Flink at the same rates, same machine (~15 min)
+	python -m bench.run_latency --engines stage1 flink --rates 100 500 1000 2500 5000 --warmup 10 --name engines
+
+bench-ckpt:     ## Flink at 1,000/s with checkpoints pushed out to every 10 min
+	python -m bench.run_latency --engines flink --rates 1000 --warmup 10 --name flink_no_ckpt --flink-args "--checkpoint-ms 600000"

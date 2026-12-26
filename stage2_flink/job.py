@@ -106,6 +106,7 @@ class RedisWriter:
         visible = now_ms()
         if self.log:
             self.log.write("".join(f"{e},{r},{visible}\n" for e, r in self.timings))
+            self.log.flush()  # on disk now, so a benchmark can stop the job without losing rows
         self.pending.clear()
         self.deletes.clear()
         self.timings.clear()
@@ -232,11 +233,11 @@ def build(env: StreamExecutionEnvironment, events, args: argparse.Namespace):
     return parsed.get_side_output(BAD_EVENTS).union(features.get_side_output(TOO_LATE_EVENTS))
 
 
-def latest_checkpoint() -> str:
+def latest_checkpoint(checkpoint_dir: Path = CHECKPOINT_DIR) -> str:
     """Newest completed checkpoint (a chk-N folder with a _metadata file)."""
-    found = sorted(CHECKPOINT_DIR.glob("*/chk-*/_metadata"), key=lambda p: p.stat().st_mtime)
+    found = sorted(checkpoint_dir.glob("*/chk-*/_metadata"), key=lambda p: p.stat().st_mtime)
     if not found:
-        raise SystemExit(f"no completed checkpoint under {CHECKPOINT_DIR}")
+        raise SystemExit(f"no completed checkpoint under {checkpoint_dir}")
     return found[-1].parent.as_uri()
 
 
@@ -251,7 +252,7 @@ def make_env(args: argparse.Namespace) -> StreamExecutionEnvironment:
     config.set_string("python.executable", sys.executable)
     config.set_string("python.client.executable", sys.executable)
     # Checkpoints: where, and keep them when the job stops so we can restart from one.
-    config.set_string("execution.checkpointing.dir", CHECKPOINT_DIR.as_uri())
+    config.set_string("execution.checkpointing.dir", args.checkpoint_dir.resolve().as_uri())
     config.set_string("execution.checkpointing.externalized-checkpoint-retention",
                       "RETAIN_ON_CANCELLATION")
     config.set_string("state.checkpoints.num-retained", "3")
@@ -259,7 +260,7 @@ def make_env(args: argparse.Namespace) -> StreamExecutionEnvironment:
     config.set_string("python.fn-execution.bundle.time", str(args.bundle_ms))  # Java <-> Python batches
     config.set_string("python.fn-execution.bundle.size", "1000")
     if args.restore:
-        path = latest_checkpoint() if args.restore == "latest" else args.restore
+        path = latest_checkpoint(args.checkpoint_dir) if args.restore == "latest" else args.restore
         config.set_string("execution.state-recovery.path", path)
         print(f"restoring state and Kafka offsets from {path}")
 
@@ -305,6 +306,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--group", default="stage2-flink")
     p.add_argument("--parallelism", type=int, default=3)
     p.add_argument("--checkpoint-ms", type=int, default=10_000)
+    p.add_argument("--checkpoint-dir", type=Path, default=CHECKPOINT_DIR,
+                   help="where checkpoints go (benchmarks use their own, so --restore stays clean)")
     p.add_argument("--flush-ms", type=int, default=5, help="max time features wait before a Redis write")
     p.add_argument("--max-batch", type=int, default=500, help="flush once this many users are waiting")
     p.add_argument("--bundle-ms", type=int, default=5, help="max time records wait to cross Java <-> Python")
@@ -335,7 +338,7 @@ def main() -> None:
     try:
         env.execute("stage2-features")
     except KeyboardInterrupt:
-        print(f"\nstopped after {time.monotonic() - started:.0f}s; checkpoints kept in {CHECKPOINT_DIR}")
+        print(f"\nstopped after {time.monotonic() - started:.0f}s; checkpoints kept in {args.checkpoint_dir}")
 
 
 if __name__ == "__main__":

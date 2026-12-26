@@ -1,0 +1,19 @@
+[
+  {
+    "rate": 500.0,
+    "batch_timeout_ms": 5,
+    "events": 15000,
+    "achieved_rate": 500.0,
+    "p50": 329.0,
+    "p95": 1078.0,
+    "p99": 1399.0,
+    "max": 1546.0,
+    "to_consumer_p50": 313.0,
+    "to_consumer_p99": 1387.0100000000002,
+    "in_consumer_p50": 5.0,
+    "in_consumer_p99": 241.0,
+    "max_behind_s": 0.0,
+    "engine": "flink",
+    "met_target": false
+  }
+]

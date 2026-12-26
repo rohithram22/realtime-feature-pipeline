@@ -1,10 +1,13 @@
 """Turn per-event timing logs into latency numbers, tables and a chart.
 
-A timing log is a CSV written by the consumer (--latency-log), one row per event:
+A timing log is a CSV written by the consumer or the Flink job (--latency-log), one row per event:
     emit_ms, received_ms, visible_ms
   emit_ms     when the generator was scheduled to send the event
-  received_ms when the consumer got the batch containing it from Kafka
-  visible_ms  when that batch's features had been written to Redis
+  received_ms when the feature code got it (Stage 1: the consumer's batch arrived from Kafka;
+              Stage 2: Flink's feature operator was handed it, after source, shuffle and the
+              hop into Python)
+  visible_ms  when its features had been written to Redis
+Stage 2 writes one file per parallel copy: <prefix>.0, <prefix>.1, ...
 """
 from __future__ import annotations
 
@@ -31,6 +34,7 @@ class RunResult:
     in_consumer_p50: float      # received -> visible: processing + Redis write
     in_consumer_p99: float
     max_behind_s: float         # generator's worst schedule slip (0 = kept up)
+    engine: str = "stage1"      # "stage1" (Python consumer) or "flink"
 
     @property
     def met_target(self) -> bool:
@@ -46,8 +50,14 @@ def load_log(path: Path) -> np.ndarray:
     return np.loadtxt(path, delimiter=",", dtype=np.int64, ndmin=2)
 
 
+def load_logs(prefix: Path) -> np.ndarray:
+    """The file itself plus any per-subtask files <prefix>.0, <prefix>.1, ..., stacked together."""
+    paths = [prefix] + sorted(prefix.parent.glob(prefix.name + ".*"))
+    return np.vstack([load_log(p) for p in paths])
+
+
 def analyze(rows: np.ndarray, rate: float, batch_timeout_ms: float, warmup_s: float,
-            duration_s: float, max_behind_s: float = 0.0) -> RunResult:
+            duration_s: float, max_behind_s: float = 0.0, engine: str = "stage1") -> RunResult:
     """Keep only events emitted inside [start + warmup, start + warmup + duration]."""
     if len(rows) == 0:
         raise ValueError("no events were recorded: is the consumer reading the topic?")
@@ -68,19 +78,19 @@ def analyze(rows: np.ndarray, rate: float, batch_timeout_ms: float, warmup_s: fl
         p50=p(total, 50), p95=p(total, 95), p99=p(total, 99), max=float(total.max()),
         to_consumer_p50=p(to_consumer, 50), to_consumer_p99=p(to_consumer, 99),
         in_consumer_p50=p(in_consumer, 50), in_consumer_p99=p(in_consumer, 99),
-        max_behind_s=max_behind_s,
+        max_behind_s=max_behind_s, engine=engine,
     )
 
 
 def markdown_table(results: list[RunResult]) -> str:
     lines = [
-        "| Target rate (ev/s) | Achieved (ev/s) | Batch wait (ms) | p50 (ms) | p95 (ms) | p99 (ms) | max (ms) "
-        "| To consumer p50 / p99 | In consumer p50 / p99 | < 500 ms p99 |",
-        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
+        "| Engine | Target rate (ev/s) | Achieved (ev/s) | Batch wait (ms) | p50 (ms) | p95 (ms) | p99 (ms) "
+        "| max (ms) | To feature code p50 / p99 | Feature code to Redis p50 / p99 | < 500 ms p99 |",
+        "|:---|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|",
     ]
     for r in results:
         lines.append(
-            f"| {r.rate:,.0f} | {r.achieved_rate:,.0f} | {r.batch_timeout_ms:.0f} | {r.p50:.0f} | {r.p95:.0f} "
+            f"| {r.engine} | {r.rate:,.0f} | {r.achieved_rate:,.0f} | {r.batch_timeout_ms:.0f} | {r.p50:.0f} | {r.p95:.0f} "
             f"| {r.p99:.0f} | {r.max:.0f} | {r.to_consumer_p50:.0f} / {r.to_consumer_p99:.0f} "
             f"| {r.in_consumer_p50:.0f} / {r.in_consumer_p99:.0f} | {'yes' if r.met_target else 'no'} |"
         )
@@ -94,10 +104,21 @@ def chart(results: list[RunResult], path: Path, title: str) -> None:
     import matplotlib.pyplot as plt
 
     by_rate = len({r.rate for r in results}) > 1
-    xs = [r.rate if by_rate else r.batch_timeout_ms for r in results]
+    engines = list(dict.fromkeys(r.engine for r in results))
     fig, ax = plt.subplots(figsize=(7, 4.2), dpi=150)
-    for label, key, style in (("p50", "p50", "-o"), ("p95", "p95", "-s"), ("p99", "p99", "-^")):
-        ax.plot(xs, [getattr(r, key) for r in results], style, label=label, linewidth=1.6, markersize=4)
+    if len(engines) == 1:  # one engine: p50, p95 and p99
+        lines = [("p50", "p50", "-o", None), ("p95", "p95", "-s", None), ("p99", "p99", "-^", None)]
+        groups = [(results, "", lines)]
+    else:                  # several engines: p50 and p99 for each, one color per engine
+        colors = ["#2E6DB4", "#D9822B", "#3A9D5D", "#8E44AD"]
+        groups = [([r for r in results if r.engine == e], f"{e} ",
+                   [("p50", "p50", "--o", colors[i % 4]), ("p99", "p99", "-^", colors[i % 4])])
+                  for i, e in enumerate(engines)]
+    for rows, prefix, lines in groups:
+        xs = [r.rate if by_rate else r.batch_timeout_ms for r in rows]
+        for label, key, style, color in lines:
+            ax.plot(xs, [getattr(r, key) for r in rows], style, label=prefix + label,
+                    linewidth=1.6, markersize=4, color=color)
     ax.axhline(TARGET_MS, color="#B03A2E", linestyle="--", linewidth=1, label="500 ms target")
     if by_rate:
         ax.set_xscale("log")
