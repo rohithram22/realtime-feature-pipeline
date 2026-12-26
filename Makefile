@@ -1,4 +1,4 @@
-.PHONY: up down ps logs smoke clean nuke topics demo schema test produce consume api bench bench-batch bench-api lab-setup lab flink-setup flink-selftest flink flink-restore
+.PHONY: up down ps logs smoke clean nuke topics demo schema test produce consume api bench bench-batch bench-api lab-setup lab flink-setup flink-selftest flink flink-restore flink-clean
 
 up:            ## start Kafka + Redis and wait until healthy
 	docker compose up -d --wait
@@ -79,3 +79,6 @@ flink:         ## run the Stage 2 Flink job (stop `make consume` first)
 
 flink-restore: ## restart the Flink job from its newest checkpoint
 	python -m stage2_flink.job --restore latest
+
+flink-clean:   ## delete saved Flink checkpoints (needed once after Step 10's graph change)
+	rm -rf flink-checkpoints	

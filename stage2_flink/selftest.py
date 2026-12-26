@@ -55,7 +55,10 @@ def main() -> None:
     config.set_string("python.executable", sys.executable)
     env = StreamExecutionEnvironment.get_execution_environment(config)
     env.set_parallelism(1)  # a collection source has one reader; keep its order intact
-    build(env, env.from_collection(values, type_info=Types.STRING()), parse_args([]))
+    # --no-idle-refresh: at the end of a finite input Flink advances event time to
+    # "infinity", which would fire every refresh timer and expire every user. Stage 1 has
+    # no timers, so we turn them off to compare like with like.
+    build(env, env.from_collection(values, type_info=Types.STRING()), parse_args(["--no-idle-refresh"]))
     started = time.monotonic()
     env.execute("stage2-selftest")
 

@@ -91,6 +91,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--items", type=int, default=20_000)
     p.add_argument("--user-skew", type=float, default=1.0, help="Zipf exponent for user activity")
     p.add_argument("--late-fraction", type=float, default=0.0, help="share of events with a past event_time")
+    p.add_argument("--late-min-s", type=float, default=5.0, help="shortest delay of a late event")
+    p.add_argument("--late-max-s", type=float, default=120.0, help="longest delay of a late event")
     p.add_argument("--bad-fraction", type=float, default=0.0, help="share of deliberately invalid events")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--topic", default=EVENTS_TOPIC)
@@ -109,7 +111,8 @@ def main() -> None:
     args = parse_args()
     sim = Simulation(SimConfig(
         n_users=args.users, n_items=args.items, user_skew=args.user_skew,
-        late_fraction=args.late_fraction, seed=args.seed,
+        late_fraction=args.late_fraction, late_min_s=args.late_min_s, late_max_s=args.late_max_s,
+        seed=args.seed,
     ))
     if args.dry_run:
         dry_run(sim, args.count)

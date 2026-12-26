@@ -3,7 +3,9 @@
     Kafka (user-events)
       -> parse & validate        (bad events -> side output -> user-events-dlq)
       -> key by user_id          (Flink re-partitions the stream by user)
-      -> FeatureFunction         (per-user state in Flink, checkpointed every 10 s)
+      -> FeatureFunction         (per-user state in Flink, checkpointed every 10 s;
+                                  event-time timers slide quiet users' windows;
+                                  far-too-late events -> side output -> DLQ)
       -> Redis                   (same keys as Stage 1, written in small batches)
 
 The feature logic is Stage 1's UserWindow, unchanged: Flink changes WHERE the
@@ -31,16 +33,19 @@ from pyflink.datastream.connectors.base import DeliveryGuarantee
 from pyflink.datastream.connectors.kafka import (KafkaOffsetResetStrategy, KafkaOffsetsInitializer,
                                                  KafkaRecordSerializationSchema, KafkaSink, KafkaSource)
 from pyflink.datastream.state import ValueStateDescriptor
+from pyflink.datastream.time_domain import TimeDomain
 
 from common.config import DLQ_TOPIC, EVENTS_TOPIC, KAFKA_BOOTSTRAP, REDIS_DB, REDIS_HOST, REDIS_PORT
 from common.feature_store import TTL_SECONDS, key_for, to_redis
 from common.schema import decode, now_ms
 from stage1_consumer.features import UserWindow
+from stage2_flink.timing import REFRESH_MS, lateness, next_refresh, refresh_action
 
 ROOT = Path(__file__).resolve().parent.parent
 JARS_DIR = ROOT / "jars"
 CHECKPOINT_DIR = ROOT / "flink-checkpoints"
 BAD_EVENTS = OutputTag("bad-events", Types.STRING())
+TOO_LATE_EVENTS = OutputTag("too-late-events", Types.STRING())
 
 
 # ---------------------------------------------------------------- operators
@@ -62,32 +67,47 @@ class RedisWriter:
         self.flush_ms, self.max_batch = flush_ms, max_batch
         self.client = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=REDIS_DB)
         self.pending: dict[int, dict] = {}
+        self.deletes: set[int] = set()            # users whose features expired
         self.timings: list[tuple[int, int]] = []  # (emit_ms, received_ms) of buffered events
         self.oldest_ms: int | None = None
         self.log = open(latency_log, "w", buffering=1 << 20) if latency_log else None
 
-    def add(self, user_id: int, features: dict, emit_ms: int, received_ms: int) -> None:
+    def add(self, user_id: int, features: dict, emit_ms: int | None, received_ms: int) -> None:
         self.pending[user_id] = features  # coalesce: only the newest version matters
-        self.timings.append((emit_ms, received_ms))
+        self.deletes.discard(user_id)
+        if emit_ms is not None:           # timer refreshes have no event to time
+            self.timings.append((emit_ms, received_ms))
         if self.oldest_ms is None:
             self.oldest_ms = received_ms
 
+    def delete(self, user_id: int, now: int) -> None:
+        self.pending.pop(user_id, None)
+        self.deletes.add(user_id)
+        if self.oldest_ms is None:
+            self.oldest_ms = now
+
+    def waiting(self) -> bool:
+        return bool(self.pending or self.deletes)
+
     def due(self, now: int) -> bool:
-        return bool(self.pending) and (len(self.pending) >= self.max_batch
-                                       or now - (self.oldest_ms or now) >= self.flush_ms)
+        return self.waiting() and (len(self.pending) >= self.max_batch
+                                   or now - (self.oldest_ms or now) >= self.flush_ms)
 
     def flush(self) -> None:
-        if not self.pending:
+        if not self.waiting():
             return
         pipe = self.client.pipeline(transaction=False)
         for user_id, features in self.pending.items():
             pipe.hset(key_for(user_id), mapping=to_redis(features))
             pipe.expire(key_for(user_id), TTL_SECONDS)
+        for user_id in self.deletes:
+            pipe.delete(key_for(user_id))  # an hour of silence: the API serves defaults again
         pipe.execute()
         visible = now_ms()
         if self.log:
             self.log.write("".join(f"{e},{r},{visible}\n" for e, r in self.timings))
         self.pending.clear()
+        self.deletes.clear()
         self.timings.clear()
         self.oldest_ms = None
 
@@ -103,10 +123,17 @@ class FeatureFunction(KeyedProcessFunction):
 
     Flink calls process_element for one user at a time (the "current key"), and
     `self.window` automatically reads and writes THAT user's state.
+
+    Two kinds of timer:
+      * processing-time (wall clock): flush buffered Redis writes if traffic stops;
+      * event-time (driven by the watermark): once a minute, slide a quiet user's window
+        forward so their counts decay, and forget them entirely after an hour of silence.
     """
 
-    def __init__(self, flush_ms: int, max_batch: int, latency_log: str | None) -> None:
+    def __init__(self, flush_ms: int, max_batch: int, latency_log: str | None,
+                 idle_refresh: bool = True) -> None:
         self.flush_ms, self.max_batch, self.latency_log = flush_ms, max_batch, latency_log
+        self.idle_refresh = idle_refresh
 
     def open(self, runtime_context: RuntimeContext) -> None:
         self.window = runtime_context.get_state(
@@ -116,28 +143,71 @@ class FeatureFunction(KeyedProcessFunction):
             log = f"{self.latency_log}.{runtime_context.get_index_of_this_subtask()}"
         self.writer = RedisWriter(self.flush_ms, self.max_batch, log)
         self.flush_timer_at: int | None = None
+        # Counters appear in the Flink web UI (job -> features -> Metrics).
+        metrics = runtime_context.get_metrics_group()
+        self.late_counter = metrics.counter("late_events")
+        self.too_late_counter = metrics.counter("too_late_events")
+        self.expired_counter = metrics.counter("expired_users")
+
+    def _schedule_flush(self, ctx, now: int) -> None:
+        if self.writer.due(now):
+            self.writer.flush()
+        elif self.writer.waiting() and self.flush_timer_at is None:
+            # Make sure a quiet stream still gets flushed: wake up in flush_ms.
+            self.flush_timer_at = now + self.flush_ms
+            ctx.timer_service().register_processing_time_timer(self.flush_timer_at)
 
     def process_element(self, event: dict, ctx: KeyedProcessFunction.Context):
         received = now_ms()
+        event_ms = event["event_time_ms"]
+        verdict = lateness(event_ms, ctx.timer_service().current_watermark())
+        if verdict == "too_late":
+            # Older than watermark - 1 hour: it can't change any window, so set it aside.
+            self.too_late_counter.inc()
+            yield TOO_LATE_EVENTS, orjson.dumps({
+                "error": "too late: event time is more than 1 hour behind the watermark",
+                "watermark_ms": ctx.timer_service().current_watermark(),
+                "payload": event,
+            }).decode()
+            return
+        if verdict == "late":
+            self.late_counter.inc()  # behind the watermark, but still inside the hour: counted
+
         window = self.window.value() or UserWindow()
         window.add(event["action"], event["genre"], event.get("rating"),
-                   event["event_time_ms"], event["emit_time_ms"])
+                   event_ms, event["emit_time_ms"])
         self.window.update(window)  # hand the changed state back to Flink
 
         self.writer.add(event["user_id"], window.features(event["user_id"], received),
                         event["emit_time_ms"], received)
-        if self.writer.due(received):
-            self.writer.flush()
-        elif self.flush_timer_at is None:
-            # Make sure a quiet stream still gets flushed: wake up in flush_ms.
-            self.flush_timer_at = received + self.flush_ms
-            ctx.timer_service().register_processing_time_timer(self.flush_timer_at)
-        return iter(())  # nothing flows downstream: Redis is the output
+        self._schedule_flush(ctx, received)
+        if self.idle_refresh:
+            ctx.timer_service().register_event_time_timer(next_refresh(event_ms))
 
     def on_timer(self, timestamp: int, ctx: KeyedProcessFunction.OnTimerContext):
-        self.flush_timer_at = None
-        self.writer.flush()
-        return iter(())
+        now = now_ms()
+        if ctx.time_domain() == TimeDomain.PROCESSING_TIME:  # the flush wake-up
+            self.flush_timer_at = None
+            self.writer.flush()
+            return
+
+        # Event-time timer: the watermark has passed `timestamp` for this user.
+        window = self.window.value()
+        if window is None:
+            return
+        user_id = ctx.get_current_key()
+        last_activity = getattr(window, "last_activity_ms", window.latest_event_ms)
+        if refresh_action(last_activity, timestamp) == "expire":
+            self.window.clear()               # free the state: Flink's own clean-up of idle keys
+            self.writer.delete(user_id, now)
+            self.expired_counter.inc()
+        else:
+            window.advance_to(timestamp)      # "it is now `timestamp`" for this user
+            self.window.update(window)
+            self.writer.add(user_id, window.features(user_id, now), None, now)
+            ctx.timer_service().register_event_time_timer(timestamp + REFRESH_MS)
+        self._schedule_flush(ctx, now)
+        yield from ()
 
     def close(self) -> None:
         self.writer.close()
@@ -145,13 +215,21 @@ class FeatureFunction(KeyedProcessFunction):
 
 # ---------------------------------------------------------------- wiring
 def build(env: StreamExecutionEnvironment, events, args: argparse.Namespace):
-    """Attach the pipeline to a stream of JSON strings. Returns the bad-event stream."""
-    parsed = events.process(ParseEvents(), output_type=Types.PICKLED_BYTE_ARRAY()).name("parse")
-    (parsed
-        .key_by(lambda e: e["user_id"], key_type=Types.LONG())
-        .process(FeatureFunction(args.flush_ms, args.max_batch, args.latency_log))
-        .name("features"))
-    return parsed.get_side_output(BAD_EVENTS)
+    """Attach the pipeline to a stream of JSON strings. Returns the dead-letter stream.
+
+    Every stateful operator gets a fixed uid. Flink matches saved state to operators by
+    uid, so with fixed uids a checkpoint still restores after the code changes.
+    """
+    parsed = (events
+              .process(ParseEvents(), output_type=Types.PICKLED_BYTE_ARRAY())
+              .name("parse").uid("parse"))
+    features = (parsed
+                .key_by(lambda e: e["user_id"], key_type=Types.LONG())
+                .process(FeatureFunction(args.flush_ms, args.max_batch, args.latency_log,
+                                         args.idle_refresh),
+                         output_type=Types.STRING())
+                .name("features").uid("features"))
+    return parsed.get_side_output(BAD_EVENTS).union(features.get_side_output(TOO_LATE_EVENTS))
 
 
 def latest_checkpoint() -> str:
@@ -232,19 +310,25 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--bundle-ms", type=int, default=5, help="max time records wait to cross Java <-> Python")
     p.add_argument("--buffer-timeout-ms", type=int, default=5, help="max time records wait in network buffers")
     p.add_argument("--latency-log", default=None, help="per-event timing CSV prefix (Step 11)")
+    p.add_argument("--idle-refresh", action=argparse.BooleanOptionalAction, default=True,
+                   help="slide quiet users' windows forward with event-time timers")
+    p.add_argument("--max-out-of-order-s", type=int, default=5,
+                   help="how far behind the newest event the watermark trails")
     return p.parse_args(argv)
 
 
 def main() -> None:
     args = parse_args()
     env = make_env(args)
-    events = env.from_source(
-        kafka_source(args),
-        # Event time = the Kafka record timestamp, which the generator set to event_time_ms.
-        WatermarkStrategy.for_bounded_out_of_orderness(Duration.of_seconds(5)),
-        "kafka: user-events",
-    )
-    build(env, events, args).sink_to(dlq_sink()).name("dead letters")
+    watermarks = (WatermarkStrategy
+                  # Event time = the Kafka record timestamp (the generator set it to event_time_ms).
+                  # The watermark trails the newest event by this much: "we've probably seen
+                  # everything older than this".
+                  .for_bounded_out_of_orderness(Duration.of_seconds(args.max_out_of_order_s))
+                  # A partition with no traffic for 30 s stops holding the watermark back.
+                  .with_idleness(Duration.of_seconds(30)))
+    events = env.from_source(kafka_source(args), watermarks, "kafka: user-events").uid("kafka-source")
+    build(env, events, args).sink_to(dlq_sink()).name("dead letters").uid("dlq-sink")
     print(f"submitting Stage 2 (parallelism {args.parallelism}, checkpoint every "
           f"{args.checkpoint_ms // 1000}s). Web UI: http://localhost:8081   Ctrl-C to stop.")
     started = time.monotonic()

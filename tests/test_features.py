@@ -114,3 +114,25 @@ def test_feature_state_tracks_users_separately():
     assert s.features(1, T0)["plays_1h"] == 1
     assert s.features(2, T0)["skips_1h"] == 1
     assert s.counts["ok"] == 2
+
+
+def test_advance_to_slides_the_window_for_a_quiet_user():
+    w = UserWindow()
+    add(w, "play", T0)
+    add(w, "play", T0 + 1 * MIN)
+    w.advance_to(T0 + 8 * MIN)  # 7 quiet minutes later
+    f = w.features(1, T0)
+    assert f["plays_5m"] == 0       # nothing in the last 5 minutes any more
+    assert f["plays_1h"] == 2       # still inside the hour
+    assert f["as_of_event_time_ms"] == T0 + 8 * MIN
+    assert w.last_activity_ms == T0 + 1 * MIN
+    w.advance_to(T0 + 62 * MIN)
+    assert w.features(1, T0)["plays_1h"] == 0
+    assert len(w.buckets) == 0
+
+
+def test_advance_to_never_moves_backwards():
+    w = UserWindow()
+    add(w, "play", T0 + 10 * MIN)
+    w.advance_to(T0)
+    assert w.latest_event_ms == T0 + 10 * MIN    

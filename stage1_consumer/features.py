@@ -34,7 +34,8 @@ class UserWindow:
 
     def __init__(self) -> None:
         self.buckets: deque[Bucket] = deque()  # oldest on the left, newest on the right
-        self.latest_event_ms = 0               # newest event time seen for this user
+        self.latest_event_ms = 0               # the window's "now" (newest event, or advanced by Flink)
+        self.last_activity_ms = 0              # newest time this user actually did something
         self.last_emit_ms = 0                  # emit time of the event that last changed us
         # Running totals over everything currently in `buckets` (= the last hour).
         self.plays = self.skips = self.finishes = 0
@@ -68,9 +69,17 @@ class UserWindow:
         # "pause" changes no feature.
 
         self.latest_event_ms = max(self.latest_event_ms, event_ms)
+        self.last_activity_ms = max(self.last_activity_ms, event_ms)
         self.last_emit_ms = emit_ms
         self._evict()
         return status
+
+    def advance_to(self, now_ms: int) -> None:
+        """Slide the window forward to now_ms with no new event (Stage 2's timers use this),
+        so a quiet user's counts drop as their old buckets fall out of the window."""
+        if now_ms > self.latest_event_ms:
+            self.latest_event_ms = now_ms
+            self._evict()
 
     def _bucket_for(self, start_ms: int) -> Bucket:
         """Find or create the bucket starting at start_ms, keeping buckets in time order."""
